@@ -27,7 +27,13 @@ export LOCAL_GID=$(id -g)
 export CUDA_IMAGE=docker.m.daocloud.io/nvidia/cuda
 ```
 
-如果你已经在 Docker daemon 里配置了可用的 Docker Hub mirror，也可以不设置 `CUDA_IMAGE`，继续使用默认的 `nvidia/cuda`。
+如果构建时报 `load metadata for docker.m.daocloud.io/nvidia/cuda... EOF`，说明 DaoCloud 镜像源当前不可用或连接被中断。先取消这个覆盖，让 Docker 使用默认官方镜像，或者换成你当前网络可访问的 Docker Hub mirror：
+
+```bash
+unset CUDA_IMAGE
+```
+
+如果你已经在 Docker daemon 里配置了可用的 Docker Hub mirror，可以不设置 `CUDA_IMAGE`，继续使用默认的 `nvidia/cuda`。
 
 ## 1. 路径
 

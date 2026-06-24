@@ -1,0 +1,81 @@
+name: hirol_fr3_pnp_cam_state_ft_to_ee_unet_val15
+
+image_shape: &image_shape [3, 224, 224]
+ft_shape: &ft_shape [4, 6]
+
+shape_meta: &shape_meta
+  obs:
+    wrist:
+      shape: *image_shape
+      type: rgb
+    side_1:
+      shape: *image_shape
+      type: rgb
+    side_2:
+      shape: *image_shape
+      type: rgb
+    state_ee:
+      shape: [15]
+      type: low_dim
+      components:
+        ee_position: [0, 3]
+        ee_quaternion: [3, 7]
+        joint_positions: [7, 14]
+        gripper_state: [14, 15]
+    ft_data:
+      shape: *ft_shape
+      type: ft
+  action:
+    shape: [8]
+    components:
+      ee_position: [0, 3]
+      ee_quaternion: [3, 7]
+      gripper_state: [7, 8]
+
+env_runner:
+  _target_: diffusion_policy.env_runner.hirol_fr3_runner.HirolFr3Runner
+  test_start_seed: 100000
+
+dataset:
+  _target_: diffusion_policy.dataset.hirol_lerobot_v3_dataset.HirolLeRobotV3Dataset
+  shape_meta: *shape_meta
+  dataset_path: ${dataset_path}
+  horizon: ${horizon}
+  pad_before: ${eval:'${n_obs_steps}-1+${n_latency_steps}'}
+  pad_after: ${eval:'${n_action_steps}-1'}
+  n_obs_steps: ${dataset_obs_steps}
+  n_latency_steps: ${n_latency_steps}
+  seed: 42
+  val_ratio: 0.15
+  max_train_episodes: null
+  window_sampling_strategy: idx
+  image_feature_map:
+    wrist: observation.images.wrist
+    side_1: observation.images.side_1
+    side_2: observation.images.side_2
+  lowdim_feature_groups:
+    state_ee:
+      - field: observation.ee_state.ee_pose
+        transform: homogeneous_pose_to_pos_quat_xyzw
+      - observation.joint
+      - observation.ee_state.gripper
+  action_feature_fields:
+    - field: action.ee_pose
+      transform: homogeneous_pose_to_pos_quat_xyzw
+    - action.gripper_state
+  timestamp_key: timestamp
+  timestamp_step_sec: null
+  timestamp_tolerance_sec: null
+  local_files_only: true
+  preload_images: true
+  load_result_add: ram
+
+  ft_dataset_path: ${ft_dataset_path}
+  ft_feature_fields:
+    - observation.ft
+  ft_timestamp_key: timestamp
+  ft_obs_key: ft_data
+  ft_mask_key: ft_mask
+  ft_window_sec: ${ft_window_sec}
+  ft_steps: ${ft_steps}
+  ft_time_offset_sec: 0.0

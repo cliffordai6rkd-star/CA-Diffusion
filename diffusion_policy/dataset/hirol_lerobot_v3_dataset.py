@@ -1,4 +1,4 @@
-from typing import Dict, List, Mapping, Optional, Sequence
+from typing import Dict, List, Mapping, Optional, Sequence, Union
 
 import copy
 import logging as log
@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 import torch
 from PIL import Image
+from scipy.spatial.transform import Rotation
 from tqdm import tqdm
 
 from diffusion_policy.common.lerobot_v3_io import LeRobotV3Dataset
@@ -44,14 +45,45 @@ def _safe_torch_from_numpy(array: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(array)
 
 
+def _coerce_numeric_array(value, dtype) -> np.ndarray:
+    array = np.asarray(_to_numpy(value))
+    if array.dtype == object:
+        if array.ndim == 0:
+            return _coerce_numeric_array(array.item(), dtype=dtype)
+        array = np.stack(
+            [_coerce_numeric_array(item, dtype=dtype) for item in array],
+            axis=0,
+        )
+    return np.asarray(array, dtype=dtype)
+
+
 def _stack_fixed_shape(values, dtype):
     arrays = []
     for value in values:
-        arr = np.asarray(_to_numpy(value), dtype=dtype)
+        arr = _coerce_numeric_array(value, dtype=dtype)
         if arr.ndim == 0:
             arr = arr.reshape(1)
         arrays.append(arr)
     return np.stack(arrays, axis=0)
+
+
+FeatureSpec = Union[str, Mapping[str, str]]
+
+
+def _parse_feature_spec(spec: FeatureSpec) -> tuple[str, Optional[str]]:
+    if isinstance(spec, str):
+        return spec, None
+    if not isinstance(spec, Mapping):
+        raise TypeError(
+            f"Feature spec must be a string or mapping, got {type(spec).__name__}."
+        )
+    field = spec.get("field")
+    if not isinstance(field, str) or not field:
+        raise ValueError(f"Feature transform spec requires a non-empty 'field': {spec}")
+    transform = spec.get("transform")
+    if transform is not None and (not isinstance(transform, str) or not transform):
+        raise ValueError(f"Feature transform must be a non-empty string: {spec}")
+    return field, transform
 
 
 def _nearest_indices(sorted_timestamps: np.ndarray, target_timestamps: np.ndarray) -> np.ndarray:
@@ -107,8 +139,8 @@ class HirolLeRobotV3Dataset(BaseImageDataset):
         max_train_episodes=None,
         window_sampling_strategy: str = "idx",
         image_feature_map: Optional[Mapping[str, str]] = None,
-        lowdim_feature_groups: Optional[Mapping[str, Sequence[str]]] = None,
-        action_feature_fields: Optional[Sequence[str]] = None,
+        lowdim_feature_groups: Optional[Mapping[str, Sequence[FeatureSpec]]] = None,
+        action_feature_fields: Optional[Sequence[FeatureSpec]] = None,
         timestamp_key: str = "timestamp",
         timestamp_step_sec: Optional[float] = None,
         timestamp_tolerance_sec: Optional[float] = None,
@@ -123,7 +155,7 @@ class HirolLeRobotV3Dataset(BaseImageDataset):
         ft_timestamp_key: str = "timestamp",
         ft_obs_key: str = "ft_data",
         ft_mask_key: str = "ft_mask",
-        ft_window_sec: float = 0.05,
+        ft_window_sec: float = 0.033333,
         ft_steps: Optional[int] = None,
         ft_time_offset_sec: float = 0.0,
     ):
@@ -245,10 +277,16 @@ class HirolLeRobotV3Dataset(BaseImageDataset):
         )
 
         self.lowdim_data = {
-            key: self._concat_columns(self.lowdim_feature_groups[key], dtype=np.float32)
+            key: self._concat_feature_specs(
+                self.lowdim_feature_groups[key],
+                dtype=np.float32,
+            )
             for key in self.lowdim_keys
         }
-        self.action_data = self._concat_columns(self.action_feature_fields, dtype=np.float32)
+        self.action_data = self._concat_feature_specs(
+            self.action_feature_fields,
+            dtype=np.float32,
+        )
         self.ft_data = None
         self.ft_timestamps = None
         self.ft_episode_ranges = None
@@ -352,12 +390,19 @@ class HirolLeRobotV3Dataset(BaseImageDataset):
                 frame_data = {}
                 for key in self.rgb_keys:
                     feature_name = self.image_feature_map[key]
-                    if feature_name not in sample:
+                    if feature_name in sample:
+                        value = sample[feature_name]
+                    elif feature_name in self.lerobot_dataset.video_keys:
+                        value = self.lerobot_dataset.get_video_frame(
+                            feature_name,
+                            frame_idx,
+                        )
+                    else:
                         raise KeyError(
                             f"Feature {feature_name!r} missing from LeRobot sample. "
                             f"Available keys: {list(sample.keys())}"
                         )
-                    frame_data[key] = _coerce_image(sample[feature_name], image_shapes[key])
+                    frame_data[key] = _coerce_image(value, image_shapes[key])
                 return frame_data
 
             self.image_data, self.load_result_cache_path = open_or_build_image_result_cache(
@@ -442,8 +487,66 @@ class HirolLeRobotV3Dataset(BaseImageDataset):
             "cannot build episode-aware window sampling."
         )
 
-    def _concat_columns(self, column_names: Sequence[str], dtype) -> np.ndarray:
-        arrays = [self._load_column(column_name, dtype=dtype) for column_name in column_names]
+    def _transform_feature_array(
+        self,
+        array: np.ndarray,
+        transform: Optional[str],
+        field_name: str,
+    ) -> np.ndarray:
+        if transform is None:
+            return array
+        if transform != "homogeneous_pose_to_pos_quat_xyzw":
+            raise ValueError(
+                f"Unsupported transform {transform!r} for feature {field_name!r}."
+            )
+        if array.shape[1:] != (4, 4):
+            raise ValueError(
+                f"Transform {transform!r} expects [N, 4, 4], got {array.shape} "
+                f"for feature {field_name!r}."
+            )
+        if not np.all(np.isfinite(array)):
+            raise ValueError(f"Feature {field_name!r} contains non-finite poses.")
+        expected_bottom_row = np.array([0.0, 0.0, 0.0, 1.0], dtype=array.dtype)
+        if not np.allclose(array[:, 3, :], expected_bottom_row, atol=1e-5):
+            raise ValueError(
+                f"Feature {field_name!r} contains invalid homogeneous transforms."
+            )
+
+        position = array[:, :3, 3]
+        quaternion_xyzw = Rotation.from_matrix(array[:, :3, :3]).as_quat()
+        quaternion_xyzw = np.asarray(quaternion_xyzw, dtype=np.float64)
+        for episode_range in self.episode_ranges:
+            episode_quaternion = quaternion_xyzw[
+                episode_range.start : episode_range.stop
+            ]
+            for idx in range(1, len(episode_quaternion)):
+                if np.dot(episode_quaternion[idx - 1], episode_quaternion[idx]) < 0:
+                    episode_quaternion[idx] *= -1.0
+
+        return np.concatenate(
+            [position, quaternion_xyzw],
+            axis=-1,
+        ).astype(np.float32)
+
+    def _concat_feature_specs(
+        self,
+        feature_specs: Sequence[FeatureSpec],
+        dtype,
+    ) -> np.ndarray:
+        arrays = []
+        for spec in feature_specs:
+            field_name, transform = _parse_feature_spec(spec)
+            array = self._load_column(field_name, dtype=np.float64 if transform else dtype)
+            array = self._transform_feature_array(
+                array,
+                transform=transform,
+                field_name=field_name,
+            )
+            if array.ndim == 1:
+                array = array.reshape(-1, 1)
+            elif array.ndim > 2:
+                array = array.reshape(len(array), -1)
+            arrays.append(array.astype(dtype, copy=False))
         if len(arrays) == 1:
             return arrays[0].astype(dtype, copy=False)
         return np.concatenate(arrays, axis=-1).astype(dtype, copy=False)
@@ -501,17 +604,58 @@ class HirolLeRobotV3Dataset(BaseImageDataset):
             self.dataset_length,
             len(self.rgb_keys),
         )
-        for frame_idx in tqdm(range(self.dataset_length), desc="Preload LeRobot images"):
-            sample = self.lerobot_dataset[frame_idx]
-            for key in self.rgb_keys:
+        pending_keys = list(self.rgb_keys)
+        if self.lerobot_dataset.uses_local_parquet_reader:
+            for key in list(pending_keys):
                 feature_name = self.image_feature_map[key]
-                if feature_name not in sample:
+                if feature_name not in self.lerobot_dataset.video_keys:
+                    continue
+                expected_shape = tuple(self.shape_meta["obs"][key]["shape"])
+                frame_count = 0
+                frames = self.lerobot_dataset.iter_video_frames(feature_name)
+                for frame_idx, frame in enumerate(
+                    tqdm(
+                        frames,
+                        total=self.dataset_length,
+                        desc=f"Preload {feature_name}",
+                    )
+                ):
+                    if frame_idx >= self.dataset_length:
+                        raise ValueError(
+                            f"Video feature {feature_name!r} has more than "
+                            f"{self.dataset_length} frames."
+                        )
+                    image_data[key][frame_idx] = _coerce_image(frame, expected_shape)
+                    frame_count = frame_idx + 1
+                if frame_count != self.dataset_length:
+                    raise ValueError(
+                        f"Video feature {feature_name!r} has {frame_count} decoded frames, "
+                        f"expected {self.dataset_length}."
+                    )
+                pending_keys.remove(key)
+
+        for frame_idx in tqdm(
+            range(self.dataset_length),
+            desc="Preload LeRobot images",
+            disable=not pending_keys,
+        ):
+            sample = self.lerobot_dataset[frame_idx]
+            for key in pending_keys:
+                feature_name = self.image_feature_map[key]
+                expected_shape = tuple(self.shape_meta["obs"][key]["shape"])
+                if feature_name in sample:
+                    value = sample[feature_name]
+                elif feature_name in self.lerobot_dataset.video_keys:
+                    value = self.lerobot_dataset.get_video_frame(
+                        feature_name,
+                        frame_idx,
+                    )
+                else:
                     raise KeyError(
                         f"Feature {feature_name!r} missing from LeRobot sample. "
                         f"Available keys: {list(sample.keys())}"
                     )
-                expected_shape = tuple(self.shape_meta["obs"][key]["shape"])
-                image_data[key][frame_idx] = _coerce_image(sample[feature_name], expected_shape)
+                image_data[key][frame_idx] = _coerce_image(value, expected_shape)
         log.info("Finished LeRobot image preload.")
         return image_data
 
@@ -598,11 +742,16 @@ class HirolLeRobotV3Dataset(BaseImageDataset):
             frame_cache[frame_idx] = self.lerobot_dataset[frame_idx]
         sample = frame_cache[frame_idx]
         if feature_name not in sample:
-            raise KeyError(
-                f"Feature {feature_name!r} missing from LeRobot sample. "
-                f"Available keys: {list(sample.keys())}"
-            )
-        return _coerce_image(sample[feature_name], expected_shape)
+            if feature_name in self.lerobot_dataset.video_keys:
+                value = self.lerobot_dataset.get_video_frame(feature_name, frame_idx)
+            else:
+                raise KeyError(
+                    f"Feature {feature_name!r} missing from LeRobot sample. "
+                    f"Available keys: {list(sample.keys())}"
+                )
+        else:
+            value = sample[feature_name]
+        return _coerce_image(value, expected_shape)
 
     def _augment_image_sequence(self, images: np.ndarray) -> np.ndarray:
         if self.image_randomer is None:
@@ -638,11 +787,26 @@ class HirolLeRobotV3Dataset(BaseImageDataset):
             target_start,
             t_img,
             self.ft_steps,
+            endpoint=False,
             dtype=np.float64,
         )
+        timestamp_epsilon = max(
+            1e-9,
+            4.0
+            * np.finfo(np.float32).eps
+            * max(1.0, abs(target_start), abs(t_img)),
+        )
 
-        left_idx = np.searchsorted(episode_ft_timestamps, target_start, side="left")
-        right_idx = np.searchsorted(episode_ft_timestamps, t_img, side="right")
+        left_idx = np.searchsorted(
+            episode_ft_timestamps,
+            target_start - timestamp_epsilon,
+            side="left",
+        )
+        right_idx = np.searchsorted(
+            episode_ft_timestamps,
+            t_img - timestamp_epsilon,
+            side="left",
+        )
         window_timestamps = episode_ft_timestamps[left_idx:right_idx]
         window_data = episode_ft_data[left_idx:right_idx]
 
@@ -659,13 +823,19 @@ class HirolLeRobotV3Dataset(BaseImageDataset):
             mask[nearest_idx] = True
             return aligned, mask
 
-        valid = (target_timestamps >= unique_timestamps[0]) & (
-            target_timestamps <= unique_timestamps[-1]
+        valid = (
+            target_timestamps >= unique_timestamps[0] - timestamp_epsilon
+        ) & (
+            target_timestamps <= unique_timestamps[-1] + timestamp_epsilon
         )
         if not np.any(valid):
             return aligned, mask
 
-        valid_target_timestamps = target_timestamps[valid]
+        valid_target_timestamps = np.clip(
+            target_timestamps[valid],
+            unique_timestamps[0],
+            unique_timestamps[-1],
+        )
         for dim_idx in range(self.ft_dim):
             aligned[valid, dim_idx] = np.interp(
                 valid_target_timestamps,

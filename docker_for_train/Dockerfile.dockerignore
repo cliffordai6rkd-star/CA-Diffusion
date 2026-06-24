@@ -18,6 +18,9 @@ hirol_dataset
 data_converter/dataset
 data_converter/output
 data_converter/outputs
+agent_skill/data
+docker_for_train/*.tar
+docker_for_train/*.tar.gz
 
 *.ckpt
 *.pt

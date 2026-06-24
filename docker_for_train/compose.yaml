@@ -6,7 +6,7 @@ services:
       context: ..
       dockerfile: docker_for_train/Dockerfile
       args:
-        CUDA_IMAGE: ${CUDA_IMAGE:-docker.m.daocloud.io/nvidia/cuda}
+        CUDA_IMAGE: ${CUDA_IMAGE:-nvidia/cuda}
         CUDA_TAG: ${CUDA_TAG:-12.4.1-cudnn-devel-ubuntu22.04}
         CUDA_RUNTIME_TAG: ${CUDA_RUNTIME_TAG:-12.4.1-cudnn-runtime-ubuntu22.04}
         PYTHON_VERSION: ${PYTHON_VERSION:-3.10}
@@ -19,6 +19,8 @@ services:
     stdin_open: true
     tty: true
     ipc: host
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     deploy:
       resources:
         reservations:
@@ -30,20 +32,23 @@ services:
        MUJOCO_GL: osmesa
        WANDB_DIR: /workspace/wandb
        MPLCONFIGDIR: /tmp/matplotlib
+       HF_HOME: /workspace/data/huggingface
+       HF_HUB_ENABLE_HF_TRANSFER: "1"
+       HF_ENDPOINT: ${HF_ENDPOINT:-https://huggingface.co}
        PYTHONPATH: /workspace
        DISPLAY: ${DISPLAY}
        XAUTHORITY: ${XAUTHORITY:-$HOME/.Xauthority}
-      #  HTTP_PROXY: ${HTTP_PROXY:-}
-      #  HTTPS_PROXY: ${HTTPS_PROXY:-}
-      #  NO_PROXY: ${NO_PROXY:-}
-      #  http_proxy: ${http_proxy:-}
-      #  https_proxy: ${https_proxy:-}
-      #  no_proxy: ${no_proxy:-}
+       HTTP_PROXY: ${HTTP_PROXY:-}
+       HTTPS_PROXY: ${HTTPS_PROXY:-}
+       NO_PROXY: ${NO_PROXY:-}
+       http_proxy: ${http_proxy:-}
+       https_proxy: ${https_proxy:-}
+       no_proxy: ${no_proxy:-}
        SDL_VIDEODRIVER: x11
        SDL_AUDIODRIVER: pulse
        UDEV: "1"
     volumes:
       - ..:/workspace
-      - ../../data:/workspace/data
+      - ../data:/workspace/data
       - ../outputs:/workspace/outputs
       - ../data_converter/dataset:/workspace/data_converter/dataset

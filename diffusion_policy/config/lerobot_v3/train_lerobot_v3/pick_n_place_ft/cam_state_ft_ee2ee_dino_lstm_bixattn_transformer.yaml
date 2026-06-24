@@ -1,0 +1,165 @@
+task: ../../task_lerobot_v3/pick_n_place_ft/hirol_fr3_pnp_cam_state_ft_to_ee_unet.yaml
+
+name: train_hirol_fr3_pnp_cam_state_ft_to_ee_dinov2_lstm_bixattn_transformer
+_target_: diffusion_policy.workspace.train_diffusion_transformer_hybrid_workspace.TrainDiffusionTransformerHybridWorkspace
+
+dataset_path: /workspace/data/zml_data/wrench_bg_lerobotv3_zml_img
+ft_dataset_path: /workspace/data/zml_data/wrench_bg_lerobotv3_zml_ft_120hz
+image_model_name: /workspace/data/models/dinov2-base
+image_local_files_only: True
+
+task_name: ${task.name}
+shape_meta: ${task.shape_meta}
+exp_name: ${name}
+
+horizon: 16
+n_obs_steps: 2
+n_action_steps: 8
+n_latency_steps: 0
+dataset_obs_steps: ${n_obs_steps}
+past_action_visible: False
+keypoint_visible_rate: 1.0
+obs_as_cond: True
+
+ft_window_sec: 0.0333333333
+ft_steps: 4
+
+policy:
+  _target_: diffusion_policy.policy.diffusion_transformer_ft_image_policy.DiffusionTransformerFtImagePolicy
+
+  shape_meta: ${shape_meta}
+
+  noise_scheduler:
+    _target_: diffusers.schedulers.scheduling_ddim.DDIMScheduler
+    num_train_timesteps: 100
+    beta_start: 0.0001
+    beta_end: 0.02
+    beta_schedule: squaredcos_cap_v2
+    clip_sample: True
+    set_alpha_to_one: True
+    steps_offset: 0
+    prediction_type: epsilon
+
+  obs_encoder:
+    _target_: diffusion_policy.model.vision.dino_ft_cross_attention_obs_encoder.DinoFtCrossAttentionObsEncoder
+    shape_meta: ${shape_meta}
+    image_model_name: ${image_model_name}
+    image_num_prefix_tokens: 1
+    image_local_files_only: ${image_local_files_only}
+    image_freeze: True
+    image_resize_shape: [224, 224]
+    image_crop_shape: null
+    image_random_crop: true
+    image_crop_keys: null
+    image_input_range: minus_one_one
+    image_imagenet_norm: True
+    ft_key: ft_data
+    ft_mask_key: ft_mask
+    ft_input_dim: 6
+    ft_encoder_type: lstm
+    ft_hidden_dim: 128
+    ft_num_layers: 1
+    embed_dim: 256
+    num_heads: 8
+    num_queries: 1
+    dropout: 0.0
+    use_image_ft_cross_attention: True
+    cross_attention_mode: bidirectional
+    cross_attention_num_heads: 8
+    cross_attention_mlp_ratio: 4
+    lowdim_embed_dim: 128
+
+  horizon: ${horizon}
+  n_action_steps: ${eval:'${n_action_steps}+${n_latency_steps}'}
+  n_obs_steps: ${n_obs_steps}
+  num_inference_steps: 8
+
+  n_layer: 8
+  n_cond_layers: 0
+  n_head: 4
+  n_emb: 256
+  p_drop_emb: 0.0
+  p_drop_attn: 0.3
+  causal_attn: True
+  time_as_cond: True
+  obs_as_cond: ${obs_as_cond}
+  pred_action_steps_only: False
+
+ema:
+  _target_: diffusion_policy.model.diffusion.ema_model.EMAModel
+  update_after_step: 0
+  inv_gamma: 1.0
+  power: 0.75
+  min_value: 0.0
+  max_value: 0.9999
+
+dataloader:
+  batch_size: 16
+  num_workers: 8
+  shuffle: True
+  pin_memory: True
+  persistent_workers: True
+  prefetch_factor: 1
+
+val_dataloader:
+  batch_size: 16
+  num_workers: 4
+  shuffle: False
+  pin_memory: True
+  persistent_workers: True
+  prefetch_factor: 1
+
+optimizer:
+  transformer_weight_decay: 1.0e-3
+  obs_encoder_weight_decay: 1.0e-6
+  learning_rate: 1.0e-4
+  betas: [0.9, 0.95]
+
+training:
+  device: "cuda:0"
+  seed: 42
+  debug: False
+  resume: False
+  lr_scheduler: cosine
+  lr_warmup_steps: 500
+  num_epochs: 1000
+  gradient_accumulate_every: 1
+  use_ema: True
+  rollout_every: 15
+  checkpoint_every: 10
+  val_every: 1
+  sample_every: 5
+  max_train_steps: null
+  max_val_steps: null
+  tqdm_interval_sec: 1.0
+
+logging:
+  project: diffusion_policy_picknp_ft
+  resume: False
+  mode: online
+  name: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}
+  tags: ["pick_place_ft", "dinov2", "lstm", "bidirectional", "transformer"]
+  id: null
+  group: null
+
+checkpoint:
+  topk:
+    monitor_key: val_loss
+    mode: min
+    k: 10
+    format_str: 'epoch={epoch:04d}_loss={val_loss:.3f}and{train_loss:.3f}.ckpt'
+  save_last_ckpt: True
+  save_last_snapshot: False
+
+multi_run:
+  run_dir: data/outputs/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+  wandb_name_base: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}
+
+hydra:
+  job:
+    override_dirname: ${name}
+  run:
+    dir: data/outputs/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+  sweep:
+    dir: data/outputs/${now:%Y.%m.%d}/${now:%H.%M.%S}_${name}_${task_name}
+    subdir: ${hydra.job.num}

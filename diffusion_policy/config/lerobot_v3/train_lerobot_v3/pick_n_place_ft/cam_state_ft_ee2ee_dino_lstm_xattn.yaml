@@ -1,10 +1,12 @@
 task: ../../task_lerobot_v3/pick_n_place_ft/hirol_fr3_pnp_cam_state_ft_to_ee_unet.yaml
 
-name: train_hirol_fr3_pnp_cam_state_ft_to_ee_dino_lstm_xattn
+name: train_hirol_fr3_pnp_cam_state_ft_to_ee_dinov2_lstm_xattn
 _target_: diffusion_policy.workspace.train_diffusion_unet_image_workspace.TrainDiffusionUnetImageWorkspace
 
-dataset_path: ???
-ft_dataset_path: ???
+dataset_path: /workspace/data/zml_data/wrench_bg_lerobotv3_zml_img
+ft_dataset_path: /workspace/data/zml_data/wrench_bg_lerobotv3_zml_ft_120hz
+image_model_name: /workspace/data/models/dinov2-base
+image_local_files_only: True
 
 task_name: ${task.name}
 shape_meta: ${task.shape_meta}
@@ -19,8 +21,8 @@ past_action_visible: False
 keypoint_visible_rate: 1.0
 obs_as_global_cond: True
 
-ft_window_sec: 0.05
-ft_steps: 10
+ft_window_sec: 0.0333333333
+ft_steps: 4
 
 policy:
   _target_: diffusion_policy.policy.diffusion_unet_image_policy.DiffusionUnetImagePolicy
@@ -40,20 +42,30 @@ policy:
   obs_encoder:
     _target_: diffusion_policy.model.vision.dino_ft_cross_attention_obs_encoder.DinoFtCrossAttentionObsEncoder
     shape_meta: ${shape_meta}
-    image_model_name: facebook/dinov3-vitb16-pretrain-lvd1689m
+    image_model_name: ${image_model_name}
+    image_num_prefix_tokens: 1
+    image_local_files_only: ${image_local_files_only}
     image_freeze: True
-    image_resize_shape: [224, 224]
+    image_resize_shape: [224, 224]  #[256, 256]
+    image_crop_shape: null  #[224, 224]
+    image_random_crop: true
+    image_crop_keys: null
     image_input_range: minus_one_one
     image_imagenet_norm: True
     ft_key: ft_data
     ft_mask_key: ft_mask
     ft_input_dim: 6
+    ft_encoder_type: lstm
     ft_hidden_dim: 128
     ft_num_layers: 1
     embed_dim: 256
     num_heads: 8
     num_queries: 1
     dropout: 0.0
+    use_image_ft_cross_attention: True
+    cross_attention_mode: ft_to_image
+    cross_attention_num_heads: 8
+    cross_attention_mlp_ratio: 4
     lowdim_embed_dim: 128
 
   horizon: ${horizon}
@@ -128,7 +140,7 @@ logging:
   resume: True
   mode: online
   name: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}
-  tags: ["${name}", "${task_name}", "${exp_name}", "ft", "dino", "lstm", "xattn"]
+  tags: ["pick_place_ft", "dinov2", "lstm", "ft_to_image", "unet"]
   id: null
   group: null
 

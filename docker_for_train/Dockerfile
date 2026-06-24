@@ -1,7 +1,7 @@
 ARG CUDA_TAG=12.4.1-cudnn-devel-ubuntu22.04
 ARG CUDA_RUNTIME_TAG=12.4.1-cudnn-runtime-ubuntu22.04
 ARG PYTHON_VERSION=3.10
-ARG CUDA_IMAGE=docker.m.daocloud.io/nvidia/cuda
+ARG CUDA_IMAGE=nvidia/cuda
 
 FROM ${CUDA_IMAGE}:${CUDA_TAG} AS builder
 
@@ -60,12 +60,15 @@ COPY setup.py ./
 COPY diffusion_policy ./diffusion_policy
 
 RUN uv pip install \
+    --index-strategy unsafe-best-match \
     --index-url https://download.pytorch.org/whl/cu124 \
     --extra-index-url https://pypi.org/simple \
     torch==2.6.0+cu124 \
     torchvision==0.21.0+cu124
 RUN uv pip install --index-strategy unsafe-best-match -r requirements/uv-common-py310-lerobot.txt
+RUN uv pip install --no-deps lerobot==0.4.0
 RUN uv pip install .
+RUN uv pip install -U wandb
 
 FROM ${CUDA_IMAGE}:${CUDA_RUNTIME_TAG} AS runtime
 
