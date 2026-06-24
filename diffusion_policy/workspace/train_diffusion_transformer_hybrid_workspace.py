@@ -58,6 +58,25 @@ class TrainDiffusionTransformerHybridWorkspace(BaseWorkspace):
         self.global_step = 0
         self.epoch = 0
 
+    def _set_image_token_dropout_progress(self, progress: float) -> None:
+        for module in self.model.modules():
+            setter = getattr(module, "set_image_token_dropout_progress", None)
+            if setter is not None:
+                setter(progress)
+
+    def _get_image_token_dropout_log(self) -> Dict[str, float]:
+        for module in self.model.modules():
+            getter = getattr(module, "get_image_token_dropout_log", None)
+            if getter is None:
+                continue
+            log_data = getter()
+            if log_data:
+                return {
+                    f"image_token_dropout/{key}": value
+                    for key, value in log_data.items()
+                }
+        return {}
+
     def log_batch_images_to_wandb(self, batch: Dict[str, torch.Tensor], wandb_run, step: int, prefix: str = "train") -> None:
         """将batch中的图片数据上传到wandb进行调试
         
@@ -242,6 +261,24 @@ class TrainDiffusionTransformerHybridWorkspace(BaseWorkspace):
                             self.log_batch_images_to_wandb(batch, wandb_run, self.global_step, "train")
 
                         # compute loss
+                        schedule_epochs = float(
+                            getattr(
+                                cfg.training,
+                                "image_token_corruption_schedule_epochs",
+                                cfg.training.num_epochs,
+                            )
+                        )
+                        if schedule_epochs <= 0:
+                            image_token_dropout_progress = 1.0
+                        else:
+                            epoch_fraction = batch_idx / max(1, len(train_dataloader))
+                            image_token_dropout_progress = min(
+                                1.0,
+                                (self.epoch + epoch_fraction) / schedule_epochs,
+                            )
+                        self._set_image_token_dropout_progress(
+                            image_token_dropout_progress
+                        )
                         raw_loss = self.model.compute_loss(batch)
                         loss = raw_loss / cfg.training.gradient_accumulate_every
                         loss.backward()
@@ -266,6 +303,7 @@ class TrainDiffusionTransformerHybridWorkspace(BaseWorkspace):
                             'epoch': self.epoch,
                             'lr': lr_scheduler.get_last_lr()[0]
                         }
+                        step_log.update(self._get_image_token_dropout_log())
 
                         is_last_batch = (batch_idx == (len(train_dataloader)-1))
                         if not is_last_batch:

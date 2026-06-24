@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from diffusion_policy.model.vision.dino_ft_cross_attention_obs_encoder import (
     DinoFtCrossAttentionObsEncoder,
     _run_masked_lstm,
+    _run_masked_recurrent,
 )
 
 
@@ -59,6 +60,7 @@ def _make_encoder(
     image_token_dropout_prob=0.0,
     image_token_dropout_scale=0.0,
     use_ft_feature_concat=False,
+    **encoder_kwargs,
 ):
     shape_meta = {
         "obs": {
@@ -90,6 +92,7 @@ def _make_encoder(
         cross_attention_mode=cross_attention_mode,
         cross_attention_num_heads=4,
         lowdim_embed_dim=8,
+        **encoder_kwargs,
     )
 
 
@@ -126,6 +129,28 @@ def test_masked_lstm_ignores_invalid_values_with_non_prefix_mask():
 
     output = _run_masked_lstm(lstm, values, valid)
     changed_output = _run_masked_lstm(lstm, changed, valid)
+
+    torch.testing.assert_close(output, changed_output)
+    assert torch.count_nonzero(output[~valid]) == 0
+
+
+def test_masked_gru_ignores_invalid_values_with_non_prefix_mask():
+    torch.manual_seed(0)
+    gru = nn.GRU(input_size=6, hidden_size=8, batch_first=True)
+    values = torch.randn(3, 4, 6)
+    valid = torch.tensor(
+        [
+            [False, False, True, True],
+            [False, True, False, False],
+            [True, False, True, False],
+        ]
+    )
+
+    changed = values.clone()
+    changed[~valid] = torch.randn_like(changed[~valid]) * 1000
+
+    output = _run_masked_recurrent(gru, values, valid)
+    changed_output = _run_masked_recurrent(gru, changed, valid)
 
     torch.testing.assert_close(output, changed_output)
     assert torch.count_nonzero(output[~valid]) == 0
@@ -201,11 +226,59 @@ def test_image_token_dropout_can_remove_image_dependence_in_train_mode():
     torch.testing.assert_close(output, changed_output)
 
 
+def test_image_token_dropout_ft_gate_keeps_image_when_ft_is_invalid():
+    encoder = _make_encoder(
+        use_image_token_dropout=True,
+        image_token_dropout_mode="token",
+        image_token_dropout_prob=1.0,
+        image_token_dropout_scale=0.0,
+        image_token_dropout_use_ft_gate=True,
+    ).train()
+    image_tokens = torch.ones(2, 4, 8)
+    ft_valid = torch.tensor(
+        [
+            [False, False, False, False],
+            [True, True, True, True],
+        ]
+    )
+
+    output = encoder._apply_image_token_dropout(image_tokens, ft_valid=ft_valid)
+
+    torch.testing.assert_close(output[0], image_tokens[0])
+    assert torch.count_nonzero(output[1]) == 0
+
+
+def test_linear_image_token_dropout_schedule_restores_image_tokens():
+    encoder = _make_encoder(
+        use_image_token_dropout=True,
+        image_token_dropout_mode="token",
+        image_token_dropout_schedule="linear",
+        image_token_dropout_start_prob=1.0,
+        image_token_dropout_end_prob=0.0,
+        image_token_dropout_start_scale=0.0,
+        image_token_dropout_end_scale=1.0,
+        image_token_dropout_use_ft_gate=True,
+    ).train()
+    image_tokens = torch.ones(2, 4, 8)
+    ft_valid = torch.ones(2, 4, dtype=torch.bool)
+
+    encoder.set_image_token_dropout_progress(0.0)
+    early = encoder._apply_image_token_dropout(image_tokens, ft_valid=ft_valid)
+    encoder.set_image_token_dropout_progress(1.0)
+    late = encoder._apply_image_token_dropout(image_tokens, ft_valid=ft_valid)
+
+    assert torch.count_nonzero(early) == 0
+    torch.testing.assert_close(late, image_tokens)
+
+
 def test_full_encoder_ignores_masked_ft_values():
     variants = [
         ("lstm", "none"),
         ("lstm", "ft_to_image"),
         ("lstm", "bidirectional"),
+        ("gru", "none"),
+        ("gru", "ft_to_image"),
+        ("gru", "bidirectional"),
         ("mlp", "ft_to_image"),
     ]
     for ft_encoder_type, cross_attention_mode in variants:
@@ -240,7 +313,7 @@ def test_full_encoder_has_zero_gradient_for_masked_ft_values():
 
 
 def test_image_ft_cross_attention_handles_all_invalid_ft():
-    for ft_encoder_type in ("lstm", "mlp"):
+    for ft_encoder_type in ("lstm", "gru", "mlp"):
         for cross_attention_mode in ("ft_to_image", "bidirectional"):
             encoder = _make_encoder(
                 ft_encoder_type=ft_encoder_type,

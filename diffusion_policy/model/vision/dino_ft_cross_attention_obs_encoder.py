@@ -67,12 +67,12 @@ def _batched_center_crop(image: torch.Tensor, crop_shape: Tuple[int, int]) -> to
     return image[:, :, top : top + crop_h, left : left + crop_w]
 
 
-def _run_masked_lstm(
-    lstm: nn.LSTM,
+def _run_masked_recurrent(
+    recurrent: Union[nn.LSTM, nn.GRU],
     values: torch.Tensor,
     valid_mask: torch.Tensor,
 ) -> torch.Tensor:
-    """Run an LSTM over valid positions only, preserving their original slots."""
+    """Run a recurrent encoder over valid positions, preserving original slots."""
     if values.ndim != 3:
         raise ValueError(f"Expected values with shape (B, K, D), got {tuple(values.shape)}.")
     if valid_mask.shape != values.shape[:2]:
@@ -84,7 +84,7 @@ def _run_masked_lstm(
         raise TypeError(f"valid_mask must be bool, got {valid_mask.dtype}.")
 
     batch_size, seq_len, _ = values.shape
-    output_dim = lstm.hidden_size * (2 if lstm.bidirectional else 1)
+    output_dim = recurrent.hidden_size * (2 if recurrent.bidirectional else 1)
     outputs = values.new_zeros(batch_size, seq_len, output_dim)
 
     lengths = valid_mask.sum(dim=1)
@@ -115,7 +115,7 @@ def _run_masked_lstm(
         batch_first=True,
         enforce_sorted=False,
     )
-    packed_outputs, _ = lstm(packed_values)
+    packed_outputs, _ = recurrent(packed_values)
     compact_outputs, _ = pad_packed_sequence(
         packed_outputs,
         batch_first=True,
@@ -129,6 +129,14 @@ def _run_masked_lstm(
     ]
     outputs[active_mask] = active_outputs
     return outputs
+
+
+def _run_masked_lstm(
+    lstm: nn.LSTM,
+    values: torch.Tensor,
+    valid_mask: torch.Tensor,
+) -> torch.Tensor:
+    return _run_masked_recurrent(lstm, values, valid_mask)
 
 
 class CrossAttentionBlock(nn.Module):
@@ -248,6 +256,17 @@ class DinoFtCrossAttentionObsEncoder(ModuleAttrMixin):
         image_token_dropout_prob: float = 0.0,
         image_token_dropout_scale: float = 0.0,
         image_token_dropout_mode: str = "modality",
+        image_token_dropout_schedule: str = "constant",
+        image_token_dropout_start_prob: Optional[float] = None,
+        image_token_dropout_end_prob: Optional[float] = None,
+        image_token_dropout_start_scale: Optional[float] = None,
+        image_token_dropout_end_scale: Optional[float] = None,
+        image_token_noise_start_std: float = 0.0,
+        image_token_noise_end_std: Optional[float] = None,
+        image_token_dropout_use_ft_gate: bool = False,
+        image_token_dropout_ft_gate_min_ratio: float = 0.0,
+        image_token_dropout_ft_gate_max_ratio: float = 1.0,
+        image_token_dropout_min_gate: float = 0.0,
         use_ft_feature_concat: bool = False,
         ft_feature_pooling: str = "masked_mean",
         use_image_ft_cross_attention: bool = False,
@@ -278,10 +297,10 @@ class DinoFtCrossAttentionObsEncoder(ModuleAttrMixin):
         self.image_token_dropout_prob = float(image_token_dropout_prob)
         self.image_token_dropout_scale = float(image_token_dropout_scale)
         self.image_token_dropout_mode = str(image_token_dropout_mode).lower()
-        if self.image_token_dropout_mode not in {"modality"}:
+        if self.image_token_dropout_mode not in {"modality", "token"}:
             raise ValueError(
                 f"Unsupported image_token_dropout_mode={image_token_dropout_mode!r}. "
-                "Expected 'modality'."
+                "Expected 'modality' or 'token'."
             )
         if not 0.0 <= self.image_token_dropout_prob <= 1.0:
             raise ValueError(
@@ -293,6 +312,72 @@ class DinoFtCrossAttentionObsEncoder(ModuleAttrMixin):
                 "image_token_dropout_scale must be in [0, 1], got "
                 f"{self.image_token_dropout_scale}."
             )
+        self.image_token_dropout_schedule = str(image_token_dropout_schedule).lower()
+        if self.image_token_dropout_schedule not in {"constant", "linear"}:
+            raise ValueError(
+                f"Unsupported image_token_dropout_schedule={image_token_dropout_schedule!r}. "
+                "Expected 'constant' or 'linear'."
+            )
+        self.image_token_dropout_start_prob = (
+            self.image_token_dropout_prob
+            if image_token_dropout_start_prob is None
+            else float(image_token_dropout_start_prob)
+        )
+        self.image_token_dropout_end_prob = (
+            self.image_token_dropout_prob
+            if image_token_dropout_end_prob is None
+            else float(image_token_dropout_end_prob)
+        )
+        self.image_token_dropout_start_scale = (
+            self.image_token_dropout_scale
+            if image_token_dropout_start_scale is None
+            else float(image_token_dropout_start_scale)
+        )
+        self.image_token_dropout_end_scale = (
+            self.image_token_dropout_scale
+            if image_token_dropout_end_scale is None
+            else float(image_token_dropout_end_scale)
+        )
+        self.image_token_noise_start_std = float(image_token_noise_start_std)
+        self.image_token_noise_end_std = (
+            0.0 if image_token_noise_end_std is None else float(image_token_noise_end_std)
+        )
+        for name, value in (
+            ("image_token_dropout_start_prob", self.image_token_dropout_start_prob),
+            ("image_token_dropout_end_prob", self.image_token_dropout_end_prob),
+            ("image_token_dropout_start_scale", self.image_token_dropout_start_scale),
+            ("image_token_dropout_end_scale", self.image_token_dropout_end_scale),
+        ):
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(f"{name} must be in [0, 1], got {value}.")
+        for name, value in (
+            ("image_token_noise_start_std", self.image_token_noise_start_std),
+            ("image_token_noise_end_std", self.image_token_noise_end_std),
+        ):
+            if value < 0.0:
+                raise ValueError(f"{name} must be non-negative, got {value}.")
+        self.image_token_dropout_use_ft_gate = bool(image_token_dropout_use_ft_gate)
+        self.image_token_dropout_ft_gate_min_ratio = float(
+            image_token_dropout_ft_gate_min_ratio
+        )
+        self.image_token_dropout_ft_gate_max_ratio = float(
+            image_token_dropout_ft_gate_max_ratio
+        )
+        self.image_token_dropout_min_gate = float(image_token_dropout_min_gate)
+        if not 0.0 <= self.image_token_dropout_min_gate <= 1.0:
+            raise ValueError(
+                "image_token_dropout_min_gate must be in [0, 1], got "
+                f"{self.image_token_dropout_min_gate}."
+            )
+        if self.image_token_dropout_ft_gate_max_ratio <= self.image_token_dropout_ft_gate_min_ratio:
+            raise ValueError(
+                "image_token_dropout_ft_gate_max_ratio must be greater than "
+                "image_token_dropout_ft_gate_min_ratio."
+            )
+        self._image_token_dropout_progress = (
+            1.0 if self.image_token_dropout_schedule == "constant" else 0.0
+        )
+        self._last_image_token_dropout_log = {}
         self.use_ft_feature_concat = bool(use_ft_feature_concat)
         self.ft_feature_pooling = str(ft_feature_pooling).lower()
         if self.ft_feature_pooling not in {"masked_mean"}:
@@ -301,10 +386,10 @@ class DinoFtCrossAttentionObsEncoder(ModuleAttrMixin):
                 "Expected 'masked_mean'."
             )
         self.ft_encoder_type = str(ft_encoder_type).lower()
-        if self.ft_encoder_type not in {"lstm", "mlp"}:
+        if self.ft_encoder_type not in {"lstm", "gru", "mlp"}:
             raise ValueError(
                 f"Unsupported ft_encoder_type={ft_encoder_type!r}. "
-                "Expected 'lstm' or 'mlp'."
+                "Expected 'lstm', 'gru', or 'mlp'."
             )
         if cross_attention_mode is None:
             cross_attention_mode = (
@@ -426,8 +511,9 @@ class DinoFtCrossAttentionObsEncoder(ModuleAttrMixin):
         if int(ft_num_layers) <= 0:
             raise ValueError(f"ft_num_layers must be positive, got {ft_num_layers}.")
         ft_num_directions = 2 if ft_bidirectional else 1
-        if self.ft_encoder_type == "lstm":
-            self.ft_lstm = nn.LSTM(
+        if self.ft_encoder_type in {"lstm", "gru"}:
+            recurrent_cls = nn.LSTM if self.ft_encoder_type == "lstm" else nn.GRU
+            ft_recurrent = recurrent_cls(
                 input_size=int(ft_input_dim),
                 hidden_size=int(ft_hidden_dim),
                 num_layers=int(ft_num_layers),
@@ -435,11 +521,15 @@ class DinoFtCrossAttentionObsEncoder(ModuleAttrMixin):
                 bidirectional=bool(ft_bidirectional),
                 dropout=float(dropout) if int(ft_num_layers) > 1 else 0.0,
             )
+            self.ft_lstm = ft_recurrent if self.ft_encoder_type == "lstm" else None
+            self.ft_gru = ft_recurrent if self.ft_encoder_type == "gru" else None
             self.ft_mlp = None
             ft_output_dim = int(ft_hidden_dim) * ft_num_directions
         else:
             if bool(ft_bidirectional):
-                raise ValueError("ft_bidirectional is only supported for ft_encoder_type='lstm'.")
+                raise ValueError(
+                    "ft_bidirectional is only supported for recurrent FT encoders."
+                )
             ft_layers = []
             in_dim = int(ft_input_dim)
             for _ in range(int(ft_num_layers)):
@@ -455,6 +545,7 @@ class DinoFtCrossAttentionObsEncoder(ModuleAttrMixin):
                 in_dim = int(ft_hidden_dim)
             self.ft_mlp = nn.Sequential(*ft_layers)
             self.ft_lstm = None
+            self.ft_gru = None
             ft_output_dim = int(ft_hidden_dim)
 
         self.image_proj = nn.Linear(int(image_hidden_dim), self.embed_dim)
@@ -595,26 +686,121 @@ class DinoFtCrossAttentionObsEncoder(ModuleAttrMixin):
 
         return torch.cat(image_tokens, dim=1)
 
-    def _apply_image_token_dropout(self, image_tokens: torch.Tensor) -> torch.Tensor:
+    def set_image_token_dropout_progress(self, progress: float):
+        self._image_token_dropout_progress = float(max(0.0, min(1.0, progress)))
+
+    def get_image_token_dropout_log(self) -> dict:
+        return dict(self._last_image_token_dropout_log)
+
+    def _current_image_token_corruption_values(self) -> tuple[float, float, float]:
+        if self.image_token_dropout_schedule == "constant":
+            return (
+                self.image_token_dropout_prob,
+                self.image_token_dropout_scale,
+                self.image_token_noise_start_std,
+            )
+
+        progress = self._image_token_dropout_progress
+        prob = (
+            self.image_token_dropout_start_prob
+            + (self.image_token_dropout_end_prob - self.image_token_dropout_start_prob)
+            * progress
+        )
+        scale = (
+            self.image_token_dropout_start_scale
+            + (self.image_token_dropout_end_scale - self.image_token_dropout_start_scale)
+            * progress
+        )
+        noise_std = (
+            self.image_token_noise_start_std
+            + (self.image_token_noise_end_std - self.image_token_noise_start_std)
+            * progress
+        )
+        return prob, scale, noise_std
+
+    def _image_token_ft_gate(
+        self,
+        image_tokens: torch.Tensor,
+        ft_valid: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        if not self.image_token_dropout_use_ft_gate or ft_valid is None:
+            return torch.ones(
+                image_tokens.shape[0],
+                dtype=image_tokens.dtype,
+                device=image_tokens.device,
+            )
+        ft_ratio = ft_valid.to(dtype=image_tokens.dtype).mean(dim=1)
+        gate = (
+            ft_ratio - self.image_token_dropout_ft_gate_min_ratio
+        ) / (
+            self.image_token_dropout_ft_gate_max_ratio
+            - self.image_token_dropout_ft_gate_min_ratio
+        )
+        gate = gate.clamp(0.0, 1.0)
+        if self.image_token_dropout_min_gate > 0.0:
+            gate = self.image_token_dropout_min_gate + (
+                1.0 - self.image_token_dropout_min_gate
+            ) * gate
+        return gate
+
+    def _apply_image_token_dropout(
+        self,
+        image_tokens: torch.Tensor,
+        ft_valid: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        self._last_image_token_dropout_log = {}
         if (
             not self.training
             or not self.use_image_token_dropout
-            or self.image_token_dropout_prob <= 0.0
         ):
             return image_tokens
-        keep = torch.rand(
-            image_tokens.shape[0],
-            1,
-            1,
-            device=image_tokens.device,
-            dtype=image_tokens.dtype,
-        )
-        scale = torch.where(
-            keep < self.image_token_dropout_prob,
-            torch.full_like(keep, self.image_token_dropout_scale),
-            torch.ones_like(keep),
-        )
-        return image_tokens * scale
+        prob, scale, noise_std = self._current_image_token_corruption_values()
+        if prob <= 0.0 and noise_std <= 0.0:
+            return image_tokens
+
+        ft_gate = self._image_token_ft_gate(image_tokens, ft_valid)
+        gate_shape = (image_tokens.shape[0], 1, 1)
+        gate = ft_gate.view(*gate_shape)
+        output = image_tokens
+        drop_mask_mean = 0.0
+
+        if prob > 0.0:
+            if self.image_token_dropout_mode == "token":
+                random_shape = (
+                    image_tokens.shape[0],
+                    image_tokens.shape[1],
+                    1,
+                )
+            else:
+                random_shape = gate_shape
+            actual_prob = (float(prob) * gate).clamp(0.0, 1.0)
+            random_values = torch.rand(
+                random_shape,
+                device=image_tokens.device,
+                dtype=image_tokens.dtype,
+            )
+            drop_mask = random_values < actual_prob
+            gated_scale = 1.0 - gate * (1.0 - float(scale))
+            token_scale = torch.where(
+                drop_mask,
+                gated_scale.expand_as(drop_mask).to(dtype=image_tokens.dtype),
+                torch.ones_like(drop_mask, dtype=image_tokens.dtype),
+            )
+            output = output * token_scale
+            drop_mask_mean = float(drop_mask.to(dtype=torch.float32).mean().item())
+
+        if noise_std > 0.0:
+            output = output + torch.randn_like(output) * float(noise_std) * gate
+
+        self._last_image_token_dropout_log = {
+            "progress": float(self._image_token_dropout_progress),
+            "prob": float(prob),
+            "scale": float(scale),
+            "noise_std": float(noise_std),
+            "ft_gate_mean": float(ft_gate.mean().item()),
+            "drop_mask_mean": drop_mask_mean,
+        }
+        return output
 
     def _encode_ft_tokens(self, obs_dict) -> tuple[torch.Tensor, torch.Tensor]:
         ft = obs_dict[self.ft_key]
@@ -636,8 +822,11 @@ class DinoFtCrossAttentionObsEncoder(ModuleAttrMixin):
                 f"got {tuple(ft_valid.shape)}."
             )
 
-        if self.ft_encoder_type == "lstm":
-            ft_tokens = _run_masked_lstm(self.ft_lstm, ft, ft_valid)
+        if self.ft_encoder_type in {"lstm", "gru"}:
+            ft_recurrent = (
+                self.ft_lstm if self.ft_encoder_type == "lstm" else self.ft_gru
+            )
+            ft_tokens = _run_masked_recurrent(ft_recurrent, ft, ft_valid)
         else:
             masked_ft = ft.masked_fill(~ft_valid.unsqueeze(-1), 0)
             ft_tokens = self.ft_mlp(masked_ft)
@@ -682,7 +871,7 @@ class DinoFtCrossAttentionObsEncoder(ModuleAttrMixin):
     def forward(self, obs_dict):
         image_tokens = self._encode_image_tokens(obs_dict)
         ft_tokens, ft_valid = self._encode_ft_tokens(obs_dict)
-        image_tokens = self._apply_image_token_dropout(image_tokens)
+        image_tokens = self._apply_image_token_dropout(image_tokens, ft_valid=ft_valid)
         image_valid = torch.ones(
             image_tokens.shape[:2],
             dtype=torch.bool,
