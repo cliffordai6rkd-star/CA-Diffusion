@@ -48,7 +48,7 @@ policy:
     image_resize_shape: [256, 256]
     image_crop_shape: [224, 224]
 
-    ft_encoder_type: gru    #lstm & mlp
+    ft_encoder_type: gru    #lstm & mlp & gru
 
     use_image_token_dropout: true
     image_token_dropout_mode: token

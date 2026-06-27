@@ -32,7 +32,11 @@ Notes:
 - For multi-GPU training, set CUDA_VISIBLE_DEVICES first, then use cuda:0 as primary device
 - Check GPU availability with: nvidia-smi
 """
-
+"""
+python train.py \
+    --config-dir=diffusion_policy/config/lerobot_v3/train_lerobot_v3/pick_n_place_ft \
+    --config-name=push_cube_ada_dino_gru_xattn_transformer_ftaware.yaml \
+"""
 import sys
 # use line-buffering for both stdout and stderr
 sys.stdout = open(sys.stdout.fileno(), mode='w', buffering=1)

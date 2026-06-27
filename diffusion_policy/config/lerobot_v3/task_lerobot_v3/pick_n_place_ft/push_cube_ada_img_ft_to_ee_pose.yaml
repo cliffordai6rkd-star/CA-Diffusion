@@ -1,0 +1,61 @@
+name: push_cube_ada_img_ft_to_ee_pose
+
+image_shape: &image_shape [3, 224, 224]
+ft_shape: &ft_shape [10, 6]
+
+shape_meta: &shape_meta
+  obs:
+    ee_cam_color:
+      shape: *image_shape
+      type: rgb
+    third_person_cam_color:
+      shape: *image_shape
+      type: rgb
+    ft_data:
+      shape: *ft_shape
+      type: ft
+  action:
+    shape: [7]
+    components:
+      ee_position: [0, 3]
+      ee_quaternion: [3, 7]
+
+env_runner:
+  _target_: diffusion_policy.env_runner.hirol_fr3_runner.HirolFr3Runner
+  test_start_seed: 100000
+
+dataset:
+  _target_: diffusion_policy.dataset.hirol_lerobot_v3_dataset.HirolLeRobotV3Dataset
+  shape_meta: *shape_meta
+  dataset_path: ${dataset_path}
+  horizon: ${horizon}
+  pad_before: ${eval:'${n_obs_steps}-1+${n_latency_steps}'}
+  pad_after: ${eval:'${n_action_steps}-1'}
+  n_obs_steps: ${dataset_obs_steps}
+  n_latency_steps: ${n_latency_steps}
+  seed: 42
+  val_ratio: 0.15
+  max_train_episodes: null
+  window_sampling_strategy: idx
+  image_feature_map:
+    ee_cam_color: observation.images.ee_cam_color
+    third_person_cam_color: observation.images.third_person_cam_color
+  lowdim_feature_groups: {}
+  action_feature_fields:
+    - action.ee_pose_7d
+  timestamp_key: timestamp
+  timestamp_step_sec: null
+  timestamp_tolerance_sec: null
+  local_files_only: true
+  preload_images: true
+  load_result_add: ram
+
+  ft_dataset_path: ${ft_dataset_path}
+  ft_feature_fields:
+    - observation.ft
+  ft_timestamp_key: timestamp
+  ft_obs_key: ft_data
+  ft_mask_key: ft_mask
+  ft_window_sec: ${ft_window_sec}
+  ft_steps: ${ft_steps}
+  ft_time_offset_sec: 0.0

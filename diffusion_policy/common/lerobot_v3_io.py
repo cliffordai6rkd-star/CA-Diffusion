@@ -89,7 +89,7 @@ class LeRobotV3Writer:
         use_videos = bool(video_keys)
         self.features = _feature_spec_for_lerobot(features, use_videos=use_videos)
         vcodec = "h264" if codec in {"mp4v", "avc1"} else codec
-        self.dataset = LeRobotDataset.create(
+        create_kwargs = dict(
             repo_id=_repo_id_from_root(self.root, repo_id),
             root=self.root,
             fps=int(fps),
@@ -98,6 +98,13 @@ class LeRobotV3Writer:
             use_videos=use_videos,
             vcodec=vcodec,
         )
+        try:
+            self.dataset = LeRobotDataset.create(**create_kwargs)
+        except TypeError as exc:
+            if "vcodec" not in str(exc):
+                raise
+            create_kwargs.pop("vcodec")
+            self.dataset = LeRobotDataset.create(**create_kwargs)
 
     def add_frame(self, frame: Mapping[str, object]) -> None:
         lerobot_frame = {}
@@ -115,13 +122,14 @@ class LeRobotV3Writer:
         self.dataset.add_frame(lerobot_frame)
 
     def save_episode(self, task: Optional[str] = None) -> None:
-        if getattr(self.dataset, "writer", None) is not None:
-            episode_buffer = self.dataset.writer.episode_buffer
-            if episode_buffer is not None and episode_buffer.get("size", 0) > 0:
-                if "next.done" in episode_buffer:
-                    episode_buffer["next.done"][-1] = np.asarray([True], dtype=np.bool_)
-                if task is not None:
-                    episode_buffer["task"] = [task for _ in episode_buffer["task"]]
+        episode_buffer = getattr(self.dataset, "episode_buffer", None)
+        if episode_buffer is None and getattr(self.dataset, "writer", None) is not None:
+            episode_buffer = getattr(self.dataset.writer, "episode_buffer", None)
+        if episode_buffer is not None and episode_buffer.get("size", 0) > 0:
+            if "next.done" in episode_buffer:
+                episode_buffer["next.done"][-1] = np.asarray([True], dtype=np.bool_)
+            if task is not None and "task" in episode_buffer:
+                episode_buffer["task"] = [task for _ in episode_buffer["task"]]
         self.dataset.save_episode()
 
     def finalize(self) -> None:
